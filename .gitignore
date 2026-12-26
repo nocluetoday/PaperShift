@@ -1,0 +1,8 @@
+/target/
+/dist/
+.DS_Store
+.env*
+!.env.example
+*.log
+/fixtures/
+/data/
