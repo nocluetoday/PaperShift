@@ -34,10 +34,9 @@ struct Style {
 impl Style {
     fn for_element(&self, element: ElementRef<'_>) -> Self {
         let mut next = self.clone();
+        (next.bold, next.italic) = crate::markup::emphasis(element, (self.bold, self.italic));
         let tag = element.value().name();
         match tag {
-            "strong" | "b" => next.bold = true,
-            "em" | "i" => next.italic = true,
             "u" | "ins" => next.underline = true,
             "s" | "strike" | "del" => next.strike = true,
             "code" | "kbd" | "samp" => {
@@ -62,18 +61,6 @@ impl Style {
                 let key = key.trim().to_ascii_lowercase();
                 let value = value.trim();
                 match key.as_str() {
-                    "font-weight"
-                        if value.eq_ignore_ascii_case("bold")
-                            || value.parse::<u16>().unwrap_or(400) >= 600 =>
-                    {
-                        next.bold = true
-                    }
-                    "font-style"
-                        if value.eq_ignore_ascii_case("italic")
-                            || value.eq_ignore_ascii_case("oblique") =>
-                    {
-                        next.italic = true
-                    }
                     "text-decoration" if value.to_ascii_lowercase().contains("underline") => {
                         next.underline = true
                     }

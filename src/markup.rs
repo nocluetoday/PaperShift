@@ -70,6 +70,8 @@ fn cocoa_rule(rule: &str) -> String {
             let _ = write!(css, "{name}:{value};");
             continue;
         }
+        // CSS font shorthand resets omitted properties, even on nested spans.
+        css.push_str("font-weight:normal;font-style:normal;");
         for token in value.split_whitespace() {
             match token {
                 "bold" | "bolder" | "600" | "700" | "800" | "900" => {
@@ -239,12 +241,52 @@ pub fn text(html: &str, md: bool) -> String {
         .unwrap();
     let mut out = String::new();
     for n in body.children() {
-        render(n, md, 0, &mut out)
+        render(n, md, 0, (false, false), &mut out)
     }
     format!("{}\n", out.trim())
 }
 
-fn render(node: NodeRef<'_, Node>, md: bool, depth: usize, out: &mut String) {
+// Resolve emphasis at the run level so that a normal span can interrupt
+// a bold or italic paragraph. Both editable writers use the same rules.
+pub fn emphasis(el: ElementRef<'_>, (mut bold, mut italic): (bool, bool)) -> (bool, bool) {
+    match el.value().name() {
+        "b" | "strong" => bold = true,
+        "i" | "em" => italic = true,
+        _ => {}
+    }
+    for prop in el.attr("style").unwrap_or_default().split(';') {
+        let Some((key, value)) = prop.split_once(':') else {
+            continue;
+        };
+        let value = value.trim().to_ascii_lowercase();
+        match key.trim().to_ascii_lowercase().as_str() {
+            "font-weight" => match value.as_str() {
+                "normal" | "lighter" => bold = false,
+                "bold" | "bolder" => bold = true,
+                _ => {
+                    if let Ok(n) = value.parse::<u16>() {
+                        bold = n >= 600
+                    }
+                }
+            },
+            "font-style" => match value.as_str() {
+                "normal" => italic = false,
+                "italic" | "oblique" => italic = true,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    (bold, italic)
+}
+
+fn render(
+    node: NodeRef<'_, Node>,
+    md: bool,
+    depth: usize,
+    inherited: (bool, bool),
+    out: &mut String,
+) {
     if depth > 100 {
         return;
     }
@@ -252,7 +294,20 @@ fn render(node: NodeRef<'_, Node>, md: bool, depth: usize, out: &mut String) {
         if t.trim().is_empty() && t.contains('\n') {
             return;
         }
-        out.push_str(t);
+        let mark = match inherited {
+            (true, true) => "***",
+            (true, false) => "**",
+            (false, true) => "*",
+            _ => "",
+        };
+        let trimmed = t.trim();
+        if md && !mark.is_empty() && !trimmed.is_empty() {
+            out.push_str(&t[..t.len() - t.trim_start().len()]);
+            let _ = write!(out, "{mark}{trimmed}{mark}");
+            out.push_str(&t[t.trim_end().len()..]);
+        } else {
+            out.push_str(t);
+        }
         return;
     }
     let Some(el) = ElementRef::wrap(node) else {
@@ -263,34 +318,13 @@ fn render(node: NodeRef<'_, Node>, md: bool, depth: usize, out: &mut String) {
         return;
     }
     let mut inner = String::new();
+    let current = if md {
+        emphasis(el, inherited)
+    } else {
+        inherited
+    };
     for n in el.children() {
-        render(n, md, depth + 1, &mut inner)
-    }
-    if md
-        && matches!(tag, "p" | "span" | "li" | "td" | "th")
-        && let Some(css) = el.attr("style")
-    {
-        let mut bold = false;
-        let mut italic = false;
-        for prop in css.split(';') {
-            let Some((key, val)) = prop.split_once(':') else {
-                continue;
-            };
-            match key.trim() {
-                "font-weight" => {
-                    bold = matches!(
-                        val.trim(),
-                        "bold" | "bolder" | "600" | "700" | "800" | "900"
-                    )
-                }
-                "font-style" => italic = matches!(val.trim(), "italic" | "oblique"),
-                _ => {}
-            }
-        }
-        let stars = "*".repeat(usize::from(bold) * 2 + usize::from(italic));
-        if !stars.is_empty() && !inner.trim().is_empty() {
-            inner = inner.replacen(inner.trim(), &format!("{stars}{}{stars}", inner.trim()), 1);
-        }
+        render(n, md, depth + 1, current, &mut inner);
     }
     let trimmed = inner.trim();
     match tag {
@@ -363,10 +397,8 @@ fn render(node: NodeRef<'_, Node>, md: bool, depth: usize, out: &mut String) {
                 el.text().collect::<String>().trim_end()
             );
         }
-        "b" | "strong" | "em" | "i" | "del" | "s" | "code" if md && !trimmed.is_empty() => {
+        "del" | "s" | "code" if md && !trimmed.is_empty() => {
             let mark = match tag {
-                "b" | "strong" => "**",
-                "i" | "em" => "*",
                 "code" => "`",
                 _ => "~~",
             };
@@ -385,6 +417,35 @@ fn render(node: NodeRef<'_, Node>, md: bool, depth: usize, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_font_shorthand_resets_only_the_inner_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let fragment = normalized(
+            r#"<p class="p1">First <span class="s1">plain</span> last</p>"#,
+            dir.path(),
+            &mut 0,
+            "p.p1 {font: italic bold 12px Helvetica} span.s1 {font: 12px Helvetica}",
+        )
+        .unwrap();
+        assert_eq!(text(&fragment, true).trim(), "***First*** plain ***last***");
+        let path = dir.path().join("mixed.docx");
+        crate::word::write(&fragment, &path, &mut 0).unwrap();
+        let xml = crate::archive::Archive::open(&path)
+            .unwrap()
+            .text("word/document.xml")
+            .unwrap();
+        let document = roxmltree::Document::parse(&xml).unwrap();
+        let runs = document
+            .descendants()
+            .filter(|n| n.has_tag_name("r"))
+            .map(|run| {
+                let has = |name: &str| run.descendants().any(|n| n.has_tag_name(name));
+                (has("b"), has("i"))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(runs, [(true, true), (false, false), (true, true)]);
+    }
+
     #[test]
     fn cocoa_class_styles_reach_word_and_markdown() {
         let dir = tempfile::tempdir().unwrap();
