@@ -6,7 +6,7 @@ use objc2::{
 };
 use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSImage};
 use objc2_foundation::{NSDictionary, NSRect, NSSize, NSString, NSURL};
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
 
 #[link(name = "PDFKit", kind = "framework")]
 unsafe extern "C" {}
@@ -107,17 +107,7 @@ pub fn to_docx(input: &Path, output: &Path) -> Result<(), String> {
         Ok(())
     })?;
     write_docx_package(workspace.path(), &pages)?;
-    let status = Command::new("/usr/bin/zip")
-        .args(["-q", "-r", "-0"])
-        .arg(output)
-        .arg(".")
-        .current_dir(workspace.path())
-        .status()
-        .map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err("Couldn’t create the Word document.".into());
-    }
-    Ok(())
+    crate::archive::package(workspace.path(), output)
 }
 
 fn write_docx_package(root: &Path, pages: &[(String, f64, f64)]) -> Result<(), String> {
@@ -228,6 +218,17 @@ fn points_to_twips(points: f64) -> i64 {
 
 fn points_to_emu(points: f64) -> i64 {
     (points.max(1.0) * 12_700.0).round() as i64
+}
+
+#[cfg(test)]
+pub fn page_count(path: &Path) -> usize {
+    let mut count = 0;
+    for_pages(path, |_, _| {
+        count += 1;
+        Ok(())
+    })
+    .unwrap();
+    count
 }
 
 #[cfg(test)]

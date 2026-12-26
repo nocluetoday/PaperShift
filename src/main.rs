@@ -1,5 +1,10 @@
+mod archive;
 mod convert;
+mod docx;
+mod markup;
+mod office;
 mod pdf;
+mod word;
 
 use convert::{Format, Saved, targets};
 use objc2::{
@@ -527,6 +532,13 @@ impl Converter {
 }
 
 fn main() {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "--renderer-path")
+    {
+        println!("{}/PaperShiftRender", env!("OUT_DIR"));
+        return;
+    }
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);

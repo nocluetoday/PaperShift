@@ -1,14 +1,11 @@
-use base64::{Engine, engine::general_purpose::STANDARD};
-use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
-use serde_json::Value;
+use crate::markup;
 use std::{
-    env, fs, io,
+    fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
-
 pub const TYPES: &[&str] = &[
     "docx", "pdf", "md", "markdown", "doc", "rtf", "odt", "html", "htm", "txt", "pptx", "xlsx",
 ];
@@ -58,7 +55,10 @@ impl Format {
             }
             Text => "Keeps the text only. Formatting and images will be lost.",
             Markdown => "Keeps headings, lists and tables where possible.",
-            Pdf => "Keeps page layout where possible. Fonts may vary.",
+            Pdf if matches!(ext(input).as_str(), "pptx" | "xlsx") => {
+                "Basic export. Charts, formulas and complex layouts may change."
+            }
+            Pdf => "Keeps page layout where possible. Fonts and page breaks may vary.",
             _ => "Keeps text editable. Some formatting may change.",
         }
     }
@@ -96,154 +96,81 @@ fn io_error(e: io::Error) -> String {
     format!("File error: {e}")
 }
 
-fn engine(name: &str) -> Conversion<PathBuf> {
-    let mut paths = Vec::new();
-    if let Ok(exe) = env::current_exe()
-        && let Some(contents) = exe.parent().and_then(Path::parent)
-    {
-        paths.push(contents.join("Resources").join(if name == "soffice" {
-            "Office.app/Contents/MacOS/soffice"
-        } else {
-            "pandoc"
-        }));
+// The native helper has its own main thread and no dependency on PATH.
+fn native(
+    input: &Path,
+    output: &Path,
+    from: &str,
+    to: &str,
+    geometry: Option<[f64; 3]>,
+) -> Conversion<()> {
+    let exe = std::env::current_exe().map_err(io_error)?;
+    let bundled = exe
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("Missing app bundle.")?
+        .join("Helpers/PaperShiftRender");
+    let helper = if cfg!(test) || cfg!(debug_assertions) {
+        PathBuf::from(env!("OUT_DIR")).join("PaperShiftRender")
+    } else {
+        bundled
+    };
+    let mut cmd = Command::new(helper);
+    cmd.arg(input).arg(output).arg(from).arg(to);
+    if let Some(page) = geometry {
+        cmd.args(page.map(|v| v.to_string()));
     }
-    if name == "soffice" {
-        paths.push("/Applications/LibreOffice.app/Contents/MacOS/soffice".into());
-    }
-    for bin in ["/opt/homebrew/bin", "/usr/local/bin"] {
-        paths.push(Path::new(bin).join(name));
-    }
-    if cfg!(debug_assertions)
-        && let Some(path) = env::var_os("PATH")
-    {
-        paths.extend(env::split_paths(&path).map(|dir| dir.join(name)));
-    }
-    paths.into_iter().find(|p| p.is_file()).ok_or_else(|| {
-        format!(
-            "Missing {name}. Install {} and try again.",
-            if name == "soffice" {
-                "LibreOffice"
-            } else {
-                "Pandoc"
-            }
-        )
-    })
-}
-
-fn run(cmd: &mut Command, out: &Path, name: &str) -> Conversion<()> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("Couldn’t start {name}: {e}"))?;
+        .map_err(|_| "Couldn’t start the built-in renderer.")?;
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait().map_err(io_error)? {
-            if status.success() && out.is_file() {
+            if status.success() && output.is_file() {
                 return Ok(());
             }
             return Err(format!(
-                "{name} couldn’t convert this file. Check the format and password protection."
+                "macOS couldn’t convert this {from} document to {to}."
             ));
         }
-        if start.elapsed() > Duration::from_secs(180) {
+        if start.elapsed() > Duration::from_secs(45) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!("{name} timed out. Try a smaller file."));
+            return Err("Document rendering timed out.".into());
         }
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(15));
     }
 }
 
-fn office(input: &Path, folder: &Path, format: Format) -> Conversion<PathBuf> {
-    fs::create_dir(folder).map_err(io_error)?;
-    let out = folder
-        .join(input.file_name().ok_or("Missing filename")?)
-        .with_extension(format.ext());
-    let profile = folder.join("profile");
-    let url = profile
-        .to_string_lossy()
-        .split('/')
-        .map(|s| utf8_percent_encode(s, NON_ALPHANUMERIC).to_string())
-        .collect::<Vec<_>>()
-        .join("/");
-    let mut cmd = Command::new(engine("soffice")?);
-    cmd.arg(format!("-env:UserInstallation=file://{url}"))
-        .args([
-            "--headless",
-            "--norestore",
-            "--convert-to",
-            format.ext(),
-            "--outdir",
-        ])
-        .arg(folder)
-        .arg(input);
-    run(&mut cmd, &out, "LibreOffice")?;
-    Ok(out)
-}
+const LETTER: [f64; 3] = [612., 792., 54.];
 
-fn pandoc(input: &Path, from: &str, out: &Path, to: &str) -> Conversion<()> {
-    let mut cmd = Command::new(engine("pandoc")?);
-    cmd.args(["--sandbox", "--wrap=none", "-f", from, "-t", to]);
-    if to == "html5" {
-        cmd.args([
-            "--embed-resources",
-            "--standalone",
-            "--metadata",
-            "pagetitle=Document",
-        ]);
+fn paper(input: &Path) -> Option<[f64; 3]> {
+    let xml = crate::archive::Archive::open(input)
+        .ok()?
+        .text("word/document.xml")
+        .ok()?;
+    let doc = roxmltree::Document::parse(&xml).ok()?;
+    let section = doc.descendants().find(|n| n.has_tag_name("sectPr"))?;
+    let read = |tag: &str, key: &str| -> Option<f64> {
+        let element = section.children().find(|n| n.has_tag_name(tag))?;
+        let twips = element
+            .attributes()
+            .find(|a| a.name() == key)?
+            .value()
+            .parse::<u32>()
+            .ok()?;
+        Some(twips as f64 / 20.)
+    };
+    let w = read("pgSz", "w")?;
+    let h = read("pgSz", "h")?;
+    if !(72.0..=2000.).contains(&w) || !(72.0..=2000.).contains(&h) {
+        return None;
     }
-    cmd.arg("-o").arg(out).arg(input);
-    run(&mut cmd, out, "Pandoc")
-}
-
-// Only inline images beneath the selected document’s directory. Pandoc itself
-// runs sandboxed, so a reference cannot silently pull in an arbitrary file.
-fn inline_images(node: &mut Value, root: &Path, skipped: &mut usize) {
-    match node {
-        Value::Array(nodes) => {
-            for n in nodes {
-                inline_images(n, root, skipped)
-            }
-        }
-        Value::Object(map) if map.get("t").and_then(Value::as_str) == Some("Image") => {
-            let Some(src) = map.get_mut("c").and_then(|c| c.pointer_mut("/2/0")) else {
-                return;
-            };
-            let Some(link) = src.as_str() else { return };
-            if link.starts_with("data:image/") {
-                return;
-            }
-            let path = root.join(percent_decode_str(link).decode_utf8_lossy().as_ref());
-            if let Ok(path) = path.canonicalize()
-                && path.starts_with(root)
-                && path.is_file()
-                && let Some(mime) = match ext(&path).as_str() {
-                    "png" => Some("png"),
-                    "jpg" | "jpeg" => Some("jpeg"),
-                    "gif" => Some("gif"),
-                    "webp" => Some("webp"),
-                    _ => None,
-                }
-                && let Ok(data) = fs::read(path)
-            {
-                *src = Value::String(format!(
-                    "data:image/{mime};base64,{}",
-                    STANDARD.encode(data)
-                ));
-            } else {
-                *skipped += 1;
-                *src = Value::String(String::new());
-            }
-        }
-        Value::Object(map) => {
-            for n in map.values_mut() {
-                inline_images(n, root, skipped)
-            }
-        }
-        _ => {}
-    }
+    let margin = read("pgMar", "left").unwrap_or(54.).min(w.min(h) / 4.);
+    Some([w, h, margin])
 }
 
 fn render(input: &Path, format: Format, tmp: &Path, skipped: &mut usize) -> Conversion<PathBuf> {
@@ -253,19 +180,13 @@ fn render(input: &Path, format: Format, tmp: &Path, skipped: &mut usize) -> Conv
         crate::pdf::to_docx(input, &out)?;
         return Ok(out);
     }
-    if matches!(
-        source.as_str(),
-        "doc" | "docx" | "odt" | "rtf" | "pptx" | "xlsx"
-    ) && matches!(format, Pdf | Word | Odt | Rtf)
-    {
-        return office(input, &tmp.join("export"), format);
+    if matches!(source.as_str(), "rtf" | "doc" | "odt") && matches!(format, Rtf | Odt) {
+        native(input, &out, &source, format.ext(), None)?;
+        return Ok(out);
     }
-    let mut path = input.to_owned();
-    let from = match source.as_str() {
-        "doc" | "rtf" => {
-            path = office(input, &tmp.join("import"), Word)?;
-            "docx"
-        }
+    let mut page = LETTER;
+    let mut css = String::new();
+    let fragment = match source.as_str() {
         "pdf" | "txt" => {
             let text = if source == "pdf" {
                 crate::pdf::extract(input)?
@@ -276,62 +197,87 @@ fn render(input: &Path, format: Format, tmp: &Path, skipped: &mut usize) -> Conv
                 fs::write(&out, text).map_err(io_error)?;
                 return Ok(out);
             }
-            let escaped = text
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
-            let html = escaped.lines().collect::<Vec<_>>().join("<br>\n");
-            path = tmp.join("text.html");
-            fs::write(&path, format!("<p>{html}</p>")).map_err(io_error)?;
-            "html"
+            format!(
+                "<div style=\"white-space:pre-wrap\">{}</div>",
+                markup::escape(&text)
+                    .replace("\r\n", "\n")
+                    .replace('\n', "<br>")
+            )
         }
-        "md" | "html" => {
-            path = tmp.join("document.json");
-            pandoc(
-                input,
-                if source == "md" {
-                    "gfm-raw_html"
-                } else {
-                    "html"
-                },
-                &path,
-                "json",
-            )?;
-            let mut doc: Value = serde_json::from_slice(&fs::read(&path).map_err(io_error)?)
-                .map_err(|_| "Invalid document structure.")?;
-            let root = input
-                .parent()
-                .ok_or("Missing source directory.")?
-                .canonicalize()
-                .map_err(io_error)?;
-            inline_images(&mut doc, &root, skipped);
-            fs::write(&path, doc.to_string()).map_err(io_error)?;
-            "json"
+        "docx" => {
+            let fragment = crate::docx::html(input, skipped)?;
+            if format == Pdf {
+                page = paper(input).unwrap_or(LETTER);
+                if fragment.starts_with("<div class=\"page-image\">") {
+                    page[2] = 0.;
+                    css = format!(
+                        ".page-image{{width:{}pt;height:{}pt;line-height:0;break-inside:avoid}}.page-image img{{height:100%!important;width:100%!important;display:block}}",
+                        page[0], page[1]
+                    );
+                }
+            }
+            fragment
         }
-        _ => source.as_str(),
-    };
-    match format {
-        Html => pandoc(&path, from, &out, "html5")?,
-        Text => pandoc(&path, from, &out, "plain")?,
-        Markdown => {
-            // HTML carries embedded image data across the conversion. Plain
-            // Markdown export from a Word document leaves broken media links.
-            if matches!(from, "docx" | "odt") {
-                let web = tmp.join("embedded.html");
-                pandoc(&path, from, &web, "html5")?;
-                pandoc(&web, "html", &out, "gfm-raw_html")?;
+        "pptx" | "xlsx" => {
+            page = [720., 540., 0.];
+            crate::office::html(input, source == "pptx", skipped)?
+        }
+        "rtf" | "doc" | "odt" => {
+            let html = tmp.join("import.html");
+            native(input, &html, &source, "html", None)?;
+            let text = fs::read_to_string(html).map_err(io_error)?;
+            if let Some((_, tail)) = text.split_once("<style type=\"text/css\">")
+                && let Some((style, _)) = tail.split_once("</style>")
+            {
+                css = style.to_string();
+            }
+            let fragment = text
+                .split_once("<body>")
+                .and_then(|(_, rest)| rest.split_once("</body>"))
+                .ok_or("No readable document body.")?
+                .0;
+            fragment.to_string()
+        }
+        "html" | "md" => {
+            let text = fs::read_to_string(input).map_err(|_| "Choose a UTF-8 file.")?;
+            let raw = if source == "md" {
+                markup::markdown(&text)
             } else {
-                pandoc(&path, from, &out, "gfm-raw_html")?;
-            }
+                text
+            };
+            markup::clean(&raw, input.parent().ok_or("Missing folder.")?, skipped)?
         }
-        _ => {
-            let word = tmp.join("draft.docx");
-            pandoc(&path, from, &word, "docx")?;
-            if format == Word {
-                return Ok(word);
+        _ => return Err("Unsupported file.".into()),
+    };
+    if fragment.trim().is_empty() {
+        return Err("No convertible content.".into());
+    }
+    match format {
+        Word => crate::word::write(&fragment, &out, skipped)?,
+        Markdown | Text => {
+            let value = markup::text(&fragment, format == Markdown);
+            if value.trim().is_empty() {
+                return Err("No text to export.".into());
             }
-            return office(&word, &tmp.join("export"), format);
+            fs::write(&out, value).map_err(io_error)?;
         }
+        Html => fs::write(&out, markup::document(&fragment, &css)).map_err(io_error)?,
+        Pdf | Rtf | Odt => {
+            let path = tmp.join("styled.html");
+            css.push_str(&format!(
+                "body img{{max-height:{}pt}}",
+                page[1] - 2. * page[2]
+            ));
+            fs::write(&path, markup::document(&fragment, &css)).map_err(io_error)?;
+            native(
+                &path,
+                &out,
+                "html",
+                format.ext(),
+                (format == Pdf).then_some(page),
+            )?;
+        }
+        Pages => unreachable!(),
     }
     Ok(out)
 }
@@ -417,6 +363,7 @@ pub fn convert(input: &Path, format: Format) -> Conversion<Saved> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
     const IMAGE: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
     #[test]
@@ -468,15 +415,11 @@ mod tests {
         let root = tmp.path().canonicalize().unwrap();
         fs::write(root.join("a b.png"), STANDARD.decode(IMAGE).unwrap()).unwrap();
         std::os::unix::fs::symlink("/etc/hosts", root.join("outside.png")).unwrap();
-        let mut doc = serde_json::json!([
-            {"t":"Image","c":[[],[],["a%20b.png",""]]},
-            {"t":"Image","c":[[],[],["outside.png",""]]},
-            {"t":"Image","c":[[],[],["https://example.invalid/file.png",""]]}
-        ]);
         let mut skipped = 0;
-        inline_images(&mut doc, &root, &mut skipped);
+        let html=markup::clean(r#"<img src="a%20b.png"><img src="outside.png"><img src="https://example.invalid/file.png"><script>alert(1)</script>"#,&root,&mut skipped).unwrap();
         assert_eq!(skipped, 2);
-        assert_eq!(doc[0]["c"][2][0], format!("data:image/png;base64,{IMAGE}"));
+        assert!(html.contains(IMAGE));
+        assert!(!html.contains("alert") && !html.contains("https"));
     }
 
     #[test]
@@ -527,6 +470,57 @@ mod tests {
             assert!(
                 text.contains("Literal") && text.contains("café") && text.contains("Line 2"),
                 "{f:?}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_page_pdf_and_layout_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = tmp.path().join("long.md");
+        let contents = (1..=120)
+            .map(|n| format!("Paragraph {n:03} ends here.\n\n"))
+            .collect::<String>();
+        fs::write(&input, contents).unwrap();
+        let file = convert(&input, Pdf).unwrap().path;
+        let text = crate::pdf::extract(&file).unwrap();
+        for n in 1..=120 {
+            assert_eq!(
+                text.matches(&format!("Paragraph {n:03}")).count(),
+                1,
+                "Lost or duplicated paragraph {n}"
+            );
+        }
+        let count = crate::pdf::page_count(&file);
+        assert!(count >= 3);
+        let fixed = convert(&file, Pages).unwrap().path;
+        let preview = convert(&fixed, Pdf).unwrap().path;
+        assert_eq!(crate::pdf::page_count(&preview), count);
+    }
+
+    #[test]
+    fn slides_and_sheets_stay_on_separate_pages() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (extension, dirname) in [("pptx", "ppt/slides"), ("xlsx", "xl/worksheets")] {
+            let root = tmp.path().join(extension);
+            let dir = root.join(dirname);
+            fs::create_dir_all(&dir).unwrap();
+            for (n, title) in [(1, "Morning"), (2, "Evening")] {
+                if extension == "pptx" {
+                    fs::write(root.join("ppt/presentation.xml"), "<presentation/>").unwrap();
+                    fs::write(dir.join(format!("slide{n}.xml")),format!("<sld><spTree><sp><txBody><p><r><t>{title}</t></r></p></txBody></sp></spTree></sld>")).unwrap();
+                } else {
+                    fs::write(dir.join(format!("sheet{n}.xml")),format!(r#"<worksheet><sheetData><row><c r="B1" t="inlineStr"><is><t>{title}</t></is></c></row></sheetData></worksheet>"#)).unwrap();
+                }
+            }
+            let input = tmp.path().join(format!("test.{extension}"));
+            crate::archive::package(&root, &input).unwrap();
+            let output = convert(&input, Pdf).unwrap().path;
+            assert_eq!(crate::pdf::page_count(&output), 2, "{extension}");
+            let text = crate::pdf::extract(&output).unwrap();
+            assert!(
+                text.contains("Morning") && text.contains("Evening"),
+                "{extension}: {text}"
             );
         }
     }
