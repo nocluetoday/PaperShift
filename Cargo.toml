@@ -1,0 +1,24 @@
+[package]
+name = "papershift"
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/nocluetoday/PaperShift"
+description = "Native macOS document conversion and pasted text export"
+
+[dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = {version="0.3.2", default-features=false, features=["std", "NSApplication","NSResponder","NSWindow","NSView","NSControl","NSTextField","NSButton","NSButtonCell","NSPopUpButton","NSCell","NSColor","NSFont","NSImage","NSImageView","NSImageRep","NSBitmapImageRep","NSMenu","NSMenuItem","NSOpenPanel","NSSavePanel","NSPanel","NSWorkspace","NSPasteboard","NSPasteboardItem","NSDragging","NSGraphics","NSRunningApplication","NSBox","objc2-core-foundation","NSText","NSTextView","NSScrollView","NSAlert","NSAttributedString","NSParagraphStyle","NSProgressIndicator"]}
+objc2-foundation = "0.3.2"
+tempfile = "3"
+percent-encoding = "2"
+base64 = "0.22"
+roxmltree = "0.21"
+zip = {version="4.6", default-features=false, features=["deflate"]}
+scraper = {version="0.24", default-features=false}
+ego-tree = "0.10"
+pulldown-cmark = {version="0.13", default-features=false, features=["html"]}
+
+[profile.release]
+strip = true
+lto = "thin"
