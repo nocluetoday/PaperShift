@@ -236,7 +236,11 @@ fn render(input: &Path, format: Format, tmp: &Path, skipped: &mut usize) -> Conv
                 .and_then(|(_, rest)| rest.split_once("</body>"))
                 .ok_or("No readable document body.")?
                 .0;
-            fragment.to_string()
+            if matches!(format, Word | Markdown) {
+                markup::normalized(fragment, tmp, skipped, &css)?
+            } else {
+                fragment.to_string()
+            }
         }
         "html" | "md" => {
             let text = fs::read_to_string(input).map_err(|_| "Choose a UTF-8 file.")?;
@@ -507,11 +511,15 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             for (n, title) in [(1, "Morning"), (2, "Evening")] {
                 if extension == "pptx" {
-                    fs::write(root.join("ppt/presentation.xml"), "<presentation/>").unwrap();
                     fs::write(dir.join(format!("slide{n}.xml")),format!("<sld><spTree><sp><txBody><p><r><t>{title}</t></r></p></txBody></sp></spTree></sld>")).unwrap();
                 } else {
                     fs::write(dir.join(format!("sheet{n}.xml")),format!(r#"<worksheet><sheetData><row><c r="B1" t="inlineStr"><is><t>{title}</t></is></c></row></sheetData></worksheet>"#)).unwrap();
                 }
+            }
+            if extension == "pptx" {
+                fs::create_dir_all(root.join("ppt/_rels")).unwrap();
+                fs::write(root.join("ppt/presentation.xml"),r#"<presentation xmlns:r="urn:relationships"><sldIdLst><sldId id="257" r:id="second"/><sldId id="256" r:id="first"/></sldIdLst></presentation>"#).unwrap();
+                fs::write(root.join("ppt/_rels/presentation.xml.rels"),r#"<Relationships><Relationship Id="first" Type="urn:office/slide" Target="slides/slide1.xml"/><Relationship Id="second" Type="urn:office/slide" Target="/ppt/slides/slide2.xml"/></Relationships>"#).unwrap();
             }
             let input = tmp.path().join(format!("test.{extension}"));
             crate::archive::package(&root, &input).unwrap();
@@ -522,6 +530,9 @@ mod tests {
                 text.contains("Morning") && text.contains("Evening"),
                 "{extension}: {text}"
             );
+            if extension == "pptx" {
+                assert!(text.find("Evening") < text.find("Morning"), "{text}");
+            }
         }
     }
 }

@@ -53,6 +53,64 @@ fn inline_image(root: &Path, src: &str) -> Option<String> {
 // Rebuild untrusted markup from supported elements. Never pass scripts,
 // remote resources, file URLs or external stylesheets to Cocoa or WebKit.
 pub fn clean(source: &str, root: &Path, skipped: &mut usize) -> Result<String, String> {
+    normalized(source, root, skipped, "")
+}
+
+// AppKit emits simple p.p1 and span.s1 rules. Expand its font shorthand
+// before discarding class attributes for the editable output formats.
+fn cocoa_rule(rule: &str) -> String {
+    let mut css = String::new();
+    for declaration in rule.split(';') {
+        let Some((name, value)) = declaration.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name != "font" {
+            let _ = write!(css, "{name}:{value};");
+            continue;
+        }
+        for token in value.split_whitespace() {
+            match token {
+                "bold" | "bolder" | "600" | "700" | "800" | "900" => {
+                    css.push_str("font-weight:bold;")
+                }
+                "italic" | "oblique" => css.push_str("font-style:italic;"),
+                _ => {
+                    // Cocoa's HTML writer labels its original point sizes as px.
+                    let size = token.split('/').next().unwrap_or("");
+                    if let Some(points) =
+                        size.strip_suffix("px").or_else(|| size.strip_suffix("pt"))
+                    {
+                        let _ = write!(css, "font-size:{points}pt;");
+                        if let Some((_, family)) = value.split_once(token)
+                            && !family.trim().is_empty()
+                        {
+                            let _ = write!(css, "font-family:{};", family.trim());
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    css
+}
+
+pub fn normalized(
+    source: &str,
+    root: &Path,
+    skipped: &mut usize,
+    cocoa_css: &str,
+) -> Result<String, String> {
+    let rules = cocoa_css
+        .split('}')
+        .filter_map(|s| s.split_once('{'))
+        .flat_map(|(keys, rule)| {
+            keys.split(',')
+                .map(move |key| (key.trim(), cocoa_rule(rule)))
+        })
+        .collect::<std::collections::HashMap<_, _>>();
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let doc = Html::parse_document(source);
     let mut out = String::new();
@@ -122,6 +180,14 @@ pub fn clean(source: &str, root: &Path, skipped: &mut usize) -> Result<String, S
         } else {
             let _ = write!(out, "<{tag}");
         }
+        let mut styles = String::new();
+        if !rules.is_empty() {
+            for class in el.value().classes() {
+                if let Some(css) = rules.get(format!("{tag}.{class}").as_str()) {
+                    styles.push_str(css);
+                }
+            }
+        }
         for (key, value) in el.value().attrs() {
             let keep = match key {
                 "alt" | "title" | "align" | "width" | "height" | "colspan" | "rowspan"
@@ -135,9 +201,14 @@ pub fn clean(source: &str, root: &Path, skipped: &mut usize) -> Result<String, S
                 "style" => !value.contains(['\\', '@', '(', '{', '}']),
                 _ => false,
             };
-            if keep {
+            if keep && key == "style" {
+                styles.push_str(value);
+            } else if keep {
                 let _ = write!(out, " {key}=\"{}\"", escape(value));
             }
+        }
+        if !styles.is_empty() {
+            let _ = write!(out, " style=\"{}\"", escape(&styles));
         }
         out.push('>');
     }
@@ -194,6 +265,32 @@ fn render(node: NodeRef<'_, Node>, md: bool, depth: usize, out: &mut String) {
     let mut inner = String::new();
     for n in el.children() {
         render(n, md, depth + 1, &mut inner)
+    }
+    if md
+        && matches!(tag, "p" | "span" | "li" | "td" | "th")
+        && let Some(css) = el.attr("style")
+    {
+        let mut bold = false;
+        let mut italic = false;
+        for prop in css.split(';') {
+            let Some((key, val)) = prop.split_once(':') else {
+                continue;
+            };
+            match key.trim() {
+                "font-weight" => {
+                    bold = matches!(
+                        val.trim(),
+                        "bold" | "bolder" | "600" | "700" | "800" | "900"
+                    )
+                }
+                "font-style" => italic = matches!(val.trim(), "italic" | "oblique"),
+                _ => {}
+            }
+        }
+        let stars = "*".repeat(usize::from(bold) * 2 + usize::from(italic));
+        if !stars.is_empty() && !inner.trim().is_empty() {
+            inner = inner.replacen(inner.trim(), &format!("{stars}{}{stars}", inner.trim()), 1);
+        }
     }
     let trimmed = inner.trim();
     match tag {
@@ -282,5 +379,39 @@ fn render(node: NodeRef<'_, Node>, md: bool, depth: usize, out: &mut String) {
             }
         }
         _ => out.push_str(&inner),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cocoa_class_styles_reach_word_and_markdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let css = "p.p1 {font: 18.0px 'Times New Roman'; color: #ff0000} span.s1 {font: italic bold 14.0px Courier}";
+        let fragment = normalized(
+            r#"<p class="p1">Plain <span class="s1">styled</span></p>"#,
+            dir.path(),
+            &mut 0,
+            css,
+        )
+        .unwrap();
+        assert_eq!(text(&fragment, true).trim(), "Plain ***styled***");
+        let file = dir.path().join("styled.docx");
+        crate::word::write(&fragment, &file, &mut 0).unwrap();
+        let xml = crate::archive::Archive::open(&file)
+            .unwrap()
+            .text("word/document.xml")
+            .unwrap();
+        for marker in [
+            "Times New Roman",
+            "Courier",
+            "<w:b/>",
+            "<w:i/>",
+            "FF0000",
+            r#"<w:sz w:val="28"/>"#,
+        ] {
+            assert!(xml.contains(marker), "{marker} missing from {xml}");
+        }
     }
 }

@@ -577,7 +577,7 @@ fn table(ctx: &mut Context<'_>, node: Node<'_, '_>) -> String {
                 output.push_str(&format!(" colspan=\"{colspan}\""));
             }
             output.push('>');
-            for content in cell.children().filter(|child| child.is_element()) {
+            for content in blocks(cell) {
                 if local_name(content.tag_name().name()) == "p" {
                     output.push_str(&render_paragraph(paragraph_info(ctx, content), true));
                 } else if local_name(content.tag_name().name()) == "tbl" {
@@ -622,10 +622,28 @@ fn render_paragraph(paragraph: Paragraph, in_cell: bool) -> String {
     )
 }
 
+// Expose the block children of a body or cell, flattening nested Word
+// content controls in document order. Tables own their cell paragraphs.
+fn blocks<'a, 'd>(root: Node<'a, 'd>) -> impl Iterator<Item = Node<'a, 'd>> {
+    root.descendants().skip(1).filter(move |node| {
+        matches!(node.tag_name().name(), "p" | "tbl")
+            && node
+                .ancestors()
+                .skip(1)
+                .take_while(|ancestor| *ancestor != root)
+                .all(|ancestor| {
+                    matches!(
+                        ancestor.tag_name().name(),
+                        "sdt" | "sdtContent" | "customXml" | "ins"
+                    )
+                })
+    })
+}
+
 fn body_html(ctx: &mut Context<'_>, body: Node<'_, '_>) -> String {
     let mut output = String::new();
     let mut open_list: Option<ListInfo> = None;
-    for node in body.children().filter(|node| node.is_element()) {
+    for node in blocks(body) {
         let name = local_name(node.tag_name().name());
         if name == "p" {
             let paragraph = paragraph_info(ctx, node);
@@ -693,6 +711,30 @@ pub fn html(input: &Path, skipped: &mut usize) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_controls_keep_text_and_tables_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let content = tmp.path().join("contents");
+        std::fs::create_dir_all(content.join("word")).unwrap();
+        std::fs::write(content.join("word/document.xml"),r#"<w:document xmlns:w="urn:word"><w:body>
+          <w:p><w:r><w:t>Before</w:t></w:r></w:p>
+          <w:sdt><w:sdtContent><w:sdt><w:sdtContent>
+          <w:p><w:r><w:t>Middle</w:t></w:r></w:p>
+          <w:tbl><w:tr><w:tc><w:sdt><w:sdtContent><w:p><w:r><w:t>Inside</w:t></w:r></w:p></w:sdtContent></w:sdt></w:tc></w:tr></w:tbl>
+          </w:sdtContent></w:sdt></w:sdtContent></w:sdt>
+          <w:p><w:r><w:t>After</w:t></w:r></w:p></w:body></w:document>"#).unwrap();
+        let file = tmp.path().join("wrapped.docx");
+        crate::archive::package(&content, &file).unwrap();
+        let output = html(&file, &mut 0).unwrap();
+        assert!(output.contains("<table"));
+        assert_eq!(
+            crate::markup::text(&output, false)
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            ["Before", "Middle", "Inside", "After"]
+        );
+    }
 
     #[test]
     fn escapes_html() {

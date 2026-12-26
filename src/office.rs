@@ -34,24 +34,10 @@ pub fn html(input: &Path, slides: bool, skipped: &mut usize) -> Result<String> {
 }
 
 fn render_pptx(archive: &mut Archive, skipped: &mut usize) -> Result<String> {
-    let names = archive.names();
-    let mut slides = names
-        .iter()
-        .filter(|name| {
-            name.strip_prefix("ppt/slides/slide")
-                .and_then(|rest| rest.strip_suffix(".xml"))
-                .is_some_and(|number| {
-                    !number.is_empty() && number.chars().all(|c| c.is_ascii_digit())
-                })
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    slides.sort_by_key(|name| slide_number(name));
-    if slides.is_empty() {
-        return Err("This presentation has no readable slides.".into());
-    }
-
-    let (native_width, native_height) = presentation_size(archive)?;
+    let xml = archive.text("ppt/presentation.xml")?;
+    let doc = Document::parse(&xml).map_err(|e| format!("Invalid presentation XML: {e}"))?;
+    let slides = slide_order(archive, &doc)?;
+    let (native_width, native_height) = presentation_size(&doc);
     let mut output = String::new();
     for (index, slide_name) in slides.iter().enumerate() {
         let xml = archive.text(slide_name)?;
@@ -117,11 +103,42 @@ fn render_pptx(archive: &mut Archive, skipped: &mut usize) -> Result<String> {
     Ok(output)
 }
 
-fn presentation_size(archive: &mut Archive) -> Result<(f64, f64)> {
-    let xml = archive.text("ppt/presentation.xml")?;
-    let doc = Document::parse(&xml).map_err(|e| format!("Invalid presentation XML: {e}"))?;
+fn slide_order(archive: &mut Archive, doc: &Document<'_>) -> Result<Vec<String>> {
+    let list = doc
+        .descendants()
+        .find(|node| node.has_tag_name("sldIdLst"))
+        .ok_or("This presentation has no slide list.")?;
+    let xml = archive.text("ppt/_rels/presentation.xml.rels")?;
+    let rels =
+        Document::parse(&xml).map_err(|e| format!("Invalid presentation relationships: {e}"))?;
+    let targets = rels
+        .descendants()
+        .filter(|n| {
+            n.has_tag_name("Relationship")
+                && n.attribute("Type").is_some_and(|t| t.ends_with("/slide"))
+                && n.attribute("TargetMode") != Some("External")
+        })
+        .filter_map(|n| Some((n.attribute("Id")?, n.attribute("Target")?)))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut slides = Vec::new();
+    for slide in list.children().filter(|n| n.has_tag_name("sldId")) {
+        // The unqualified id is a number. The namespaced r:id points to a part.
+        let target = slide
+            .attributes()
+            .find(|a| a.name() == "id" && a.namespace().is_some())
+            .and_then(|a| targets.get(a.value()))
+            .ok_or("Missing slide relationship.")?;
+        slides.push(resolve_entry("ppt", target));
+    }
+    if slides.is_empty() {
+        return Err("This presentation has no readable slides.".into());
+    }
+    Ok(slides)
+}
+
+fn presentation_size(doc: &Document<'_>) -> (f64, f64) {
     let Some(size) = doc.descendants().find(|node| node.has_tag_name("sldSz")) else {
-        return Ok((13_716_000.0, 10_287_000.0));
+        return (13_716_000.0, 10_287_000.0);
     };
     let width: f64 = size
         .attribute("cx")
@@ -131,7 +148,7 @@ fn presentation_size(archive: &mut Archive) -> Result<(f64, f64)> {
         .attribute("cy")
         .and_then(|value| value.parse().ok())
         .unwrap_or(10_287_000.0);
-    Ok((width.max(1.0), height.max(1.0)))
+    (width.max(1.0), height.max(1.0))
 }
 
 fn shape_box(
@@ -198,10 +215,10 @@ fn slide_relationships(
     archive: &mut Archive,
     slide_name: &str,
 ) -> Result<std::collections::HashMap<String, String>> {
-    let Some(file_name) = slide_name.strip_prefix("ppt/slides/") else {
+    let Some((parent, file_name)) = slide_name.rsplit_once('/') else {
         return Ok(std::collections::HashMap::new());
     };
-    let rel_name = format!("ppt/slides/_rels/{file_name}.rels");
+    let rel_name = format!("{parent}/_rels/{file_name}.rels");
     let xml = match archive.text(&rel_name) {
         Ok(xml) => xml,
         Err(_) => return Ok(std::collections::HashMap::new()),
@@ -225,7 +242,7 @@ fn slide_relationships(
         {
             continue;
         }
-        relationships.insert(id.to_string(), resolve_entry("ppt/slides", target));
+        relationships.insert(id.to_string(), resolve_entry(parent, target));
     }
     Ok(relationships)
 }
@@ -486,13 +503,6 @@ fn escape_html(value: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
-}
-
-fn slide_number(name: &str) -> usize {
-    name.strip_prefix("ppt/slides/slide")
-        .and_then(|value| value.strip_suffix(".xml"))
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(usize::MAX)
 }
 
 fn sheet_number(name: &str) -> usize {
